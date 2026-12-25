@@ -568,7 +568,9 @@ def collect_diff(folder: str, task: str, diff_base: Optional[str]) -> tuple[str,
     """The changes a scene asked to have attached (`diff: true`), or the ones `--diff` names."""
     git_base = ["git", "--no-optional-locks", "-C", folder, "-c", "core.quotePath=false"]
     if diff_base is not None:
-        spec = ["diff", "HEAD"] if diff_base == "HEAD" else ["diff", f"{diff_base}...HEAD"]
+        if diff_base.startswith("-"):
+            raise Fail(f"无效的 --diff 基线：{diff_base!r}（不能以 - 开头）", 1)
+        spec = ["diff", "HEAD", "--", "."] if diff_base == "HEAD" else ["diff", f"{diff_base}...HEAD", "--", "."]
         proc = subprocess.run(git_base + spec, capture_output=True, text=True, encoding="utf-8", errors="replace")
         if proc.returncode != 0:
             raise Fail(f"导出 diff 失败（git {' '.join(spec)}）：{proc.stderr.strip()[:200]}", 1)
@@ -585,7 +587,7 @@ def collect_diff(folder: str, task: str, diff_base: Optional[str]) -> tuple[str,
     has_diff_ref = bool(re.search(r"diff --git|^@@ |\.(?:diff|patch)\b", task, re.M))
     if has_diff_ref:
         return "", None
-    proc = subprocess.run(git_base + ["diff", "HEAD"], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    proc = subprocess.run(git_base + ["diff", "HEAD", "--", "."], capture_output=True, text=True, encoding="utf-8", errors="replace")
     tracked = proc.stdout.rstrip() if proc.returncode == 0 else ""
     untracked = _collect_untracked_diffs(folder, git_base) if proc.returncode == 0 else ""
     combined = (tracked + "\n" + untracked).strip() if tracked and untracked else (tracked or untracked)
@@ -655,17 +657,19 @@ def how(config: Config, scene: SceneSpec, name: str, once: Optional[dict[str, st
 
 def snapshot(folder: str) -> tuple[str, dict[str, tuple[str, Optional[tuple[int, int]]]]]:
     """HEAD and every changed or untracked file's size and time; outside a repository, every file's."""
-    def stat(path: str) -> Optional[tuple[int, int]]:
+    def stat(base: str, path: str) -> Optional[tuple[int, int]]:
         try:
-            s = os.stat(os.path.join(folder, path))
+            s = os.stat(os.path.join(base, path))
             return s.st_size, s.st_mtime_ns
         except OSError:
             return None
 
     git = ["git", "--no-optional-locks", "-C", folder, "-c", "core.quotePath=false"]  # plain `git status` rewrites the index
-    listed = subprocess.run(git + ["status", "--porcelain", "-uall", "-z"], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    listed = subprocess.run(git + ["status", "--porcelain", "-uall", "-z", "--", "."], capture_output=True, text=True, encoding="utf-8", errors="replace")
     if listed.returncode == 0:
         head = subprocess.run(git + ["rev-parse", "HEAD"], capture_output=True, text=True, encoding="utf-8", errors="replace").stdout.strip()
+        top_proc = subprocess.run(git + ["rev-parse", "--show-toplevel"], capture_output=True, text=True, encoding="utf-8", errors="replace")
+        repo_root = top_proc.stdout.strip() if top_proc.returncode == 0 and top_proc.stdout.strip() else folder
         entries: dict[str, tuple[str, Optional[tuple[int, int]]]] = {}
         tokens = listed.stdout.split("\0")
         idx = 0
@@ -675,12 +679,12 @@ def snapshot(folder: str) -> tuple[str, dict[str, tuple[str, Optional[tuple[int,
             if len(entry) <= 3:
                 continue
             status, rel = entry[:2], entry[3:]
-            entries[rel] = (status, stat(rel))
+            entries[rel] = (status, stat(repo_root, rel))
             if ("R" in status or "C" in status) and idx < len(tokens):
                 old_rel = tokens[idx]
                 idx += 1
                 if old_rel:
-                    entries[old_rel] = (status + "<-", stat(old_rel))
+                    entries[old_rel] = (status + "<-", stat(repo_root, old_rel))
         return head, entries
     files: dict[str, tuple[str, Optional[tuple[int, int]]]] = {}
     for root, dirs, names in os.walk(folder):
@@ -689,7 +693,7 @@ def snapshot(folder: str) -> tuple[str, dict[str, tuple[str, Optional[tuple[int,
             if name == ".DS_Store":
                 continue
             path = os.path.relpath(os.path.join(root, name), folder)
-            files[path] = ("", stat(path))
+            files[path] = ("", stat(folder, path))
     return "", files
 
 
@@ -732,6 +736,7 @@ def environment(member: MemberConfig) -> dict[str, str]:
                     val = val[1:-1]
                 if eq and key and not key.startswith("#"):
                     env[key] = val
+    env[MARK] = "1"
     return env
 
 
@@ -940,7 +945,7 @@ def call_codex(
     log: TextIO,
     deadline: float,
 ) -> CallResult:
-    sandbox = "workspace-write"  # the same in every scene: what it may do is said in the prompt
+    sandbox = "workspace-write" if write else "read-only"
     fd, out = tempfile.mkstemp(prefix="cast-answer.")
     os.close(fd)
     try:
@@ -1950,6 +1955,11 @@ def run(args: list[str]) -> None:
             try:
                 got = call(config, name, scene, folder, prompt, scene["write"], resume or None, log, once)
             except Fail as err:
+                head_err, after_err = snapshot(folder)
+                if head_err != head_before:
+                    say(f"注意：调用虽然失败，但它在 {folder} 里提交了或换了分支（{head_before[:8]} → {head_err[:8]}）")
+                if not scene["write"] and (changed_err := touched(before, after_err)):
+                    say("注意：调用虽然失败，但这一轮只让看，目录里这些文件变了：" + "、".join(changed_err[:20]))
                 if err.code == 2:
                     note_failure(name, str(err))
                     m_info = config["members"][name]
@@ -1968,6 +1978,10 @@ def run(args: list[str]) -> None:
     head_after, after = snapshot(folder)
     say(f"{name} 答完了，用了 {int(time.time() - started) // 60} 分 {int(time.time() - started) % 60} 秒")
     if not got["answer"].strip():
+        if head_after != head_before:
+            say(f"注意：虽然没拿到回答，但它在 {folder} 里提交了或换了分支（{head_before[:8]} → {head_after[:8]}）")
+        if not scene["write"] and (changed_empty := touched(before, after)):
+            say("注意：虽然没拿到回答，但这一轮只让看，目录里这些文件变了：" + "、".join(changed_empty[:20]))
         note_failure(name, "没拿到回答")
         if not explicit_to and fallbacks:
             say(f"不要对 {name} 连着重试；未点名可改用下一顺位：--to {fallbacks[0]}")
